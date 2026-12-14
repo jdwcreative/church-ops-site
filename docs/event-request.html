@@ -1279,6 +1279,7 @@
       const teamId = (params.get("teamId") || "").trim();
 
       const state = {
+        canRetry: false,
         pricingReady: false,
         campuses: [],
         disclaimer: DEFAULT_DISCLAIMER,
@@ -2239,6 +2240,17 @@
       const nextButton = domById("nextButton");
       const submitButton = domById("submitButton");
       const defaultSubmitButtonText = submitButton.textContent.trim();
+      const unconfirmedMessage = "We couldn’t confirm your request. Select Retry with the same details. Changing the details sends a new request.";
+
+      function clearRetryOnEdit() {
+        if (state.canRetry) {
+          state.canRetry = false;
+          submitButton.textContent = defaultSubmitButtonText;
+          clearMessages();
+        }
+      }
+      form.addEventListener("input", clearRetryOnEdit);
+      form.addEventListener("change", clearRetryOnEdit);
 
       backButton.addEventListener("click", function () {
         clearMessages();
@@ -2258,19 +2270,57 @@
       });
 
       function startSubmitting(message) {
+        // A late success resets the form. Don't accept new edits until the reply or timeout.
+        form.inert = true;
+        state.canRetry = false;
         submitButton.disabled = true;
         submitButton.textContent = "Submitting...";
         setSubmitProgress(message);
       }
 
-      function finishSubmitting() {
+      function finishSubmitting(unconfirmed) {
+        form.inert = false;
+        state.canRetry = unconfirmed;
         submitButton.disabled = false;
-        submitButton.textContent = defaultSubmitButtonText;
+        submitButton.textContent = unconfirmed ? "Retry" : defaultSubmitButtonText;
         hideSubmitProgress();
+      }
+
+      const pendingSubmissions = new Map();
+      async function pendingEventSubmission(body) {
+        let storageKey;
+        if (window.crypto.subtle) {
+          const digest = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
+          storageKey = "churchops:event-request:" + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+        }
+        const memoryKey = storageKey || body;
+        let submissionId = pendingSubmissions.get(memoryKey);
+        if (storageKey && !submissionId) {
+          try {
+            const savedId = window.sessionStorage.getItem(storageKey);
+            if (savedId && /^[a-f0-9]{32}$/.test(savedId)) submissionId = savedId;
+          } catch (_) {
+            // Keep same-page retries available if the browser blocks storage.
+          }
+        }
+        if (!submissionId) {
+          const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+          submissionId = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+        }
+        pendingSubmissions.set(memoryKey, submissionId);
+        if (storageKey) {
+          try {
+            window.sessionStorage.setItem(storageKey, submissionId);
+          } catch (_) {
+            // The in-memory attempt still covers retries on this page.
+          }
+        }
+        return { submissionId, storageKey, memoryKey };
       }
 
       form.addEventListener("submit", async function (evt) {
         evt.preventDefault();
+        if (submitButton.disabled || state.currentStep !== FINAL_STEP_INDEX) return;
         clearMessages();
         syncAllDateTimePairs();
         syncDependentScheduleCards();
@@ -2428,24 +2478,45 @@
 
         startSubmitting("Submitting your event request...");
 
+        let unconfirmed = false;
+        let timeoutId;
         try {
+          const body = JSON.stringify(payload);
+          const attempt = await pendingEventSubmission(body);
+          const controller = new AbortController();
+          timeoutId = window.setTimeout(() => controller.abort(), 30000);
           const resp = await fetch(SUBMIT_URL, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
+            body: JSON.stringify({ ...payload, submissionId: attempt.submissionId }),
+            signal: controller.signal
           });
+          const data = await resp.json().catch(function () { return {}; });
 
           if (!resp.ok) {
-            const data = await resp.json().catch(function () { return {}; });
             const msg =
               (data && data.error) ||
               (data && data.message) ||
               "There was an error submitting your event request.";
-            showError(msg);
-            finishSubmitting();
+            unconfirmed = resp.status >= 500;
+            showError(unconfirmed ? msg + " " + unconfirmedMessage : msg);
             return;
           }
 
+          if (!data || typeof data.id !== "string" || !data.id.trim()) {
+            unconfirmed = true;
+            showError(unconfirmedMessage);
+            return;
+          }
+
+          pendingSubmissions.delete(attempt.memoryKey);
+          if (attempt.storageKey) {
+            try {
+              window.sessionStorage.removeItem(attempt.storageKey);
+            } catch (_) {
+              // The confirmed attempt is already cleared from memory.
+            }
+          }
           form.reset();
           syncAllDateTimePairs();
           syncDependentScheduleCards();
@@ -2459,9 +2530,11 @@
           showSuccess("Thank you. Your event request has been submitted, and our team will follow up soon.");
         } catch (err) {
           console.error("submitExternalEventRequest error", err);
-          showError("Unexpected error submitting your request. Please try again in a moment.");
+          unconfirmed = true;
+          showError(unconfirmedMessage);
         } finally {
-          finishSubmitting();
+          window.clearTimeout(timeoutId);
+          finishSubmitting(unconfirmed);
         }
       });
 

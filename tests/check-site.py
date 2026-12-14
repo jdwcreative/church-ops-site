@@ -23,10 +23,14 @@ class Page(HTMLParser):
   if tag in ['input','textarea','select']:self.fields.append(a.get('id'))
 errors=[];checks=0
 original=json.loads((ROOT/'tests/original-files.json').read_text())
+# Audit #13 deliberately changes the operational Event form. Keep its original
+# digest in the baseline and verify the exact reviewed retry-safe successor.
+reviewed_successors={'event-request.html':'1a292c2c61dbb3cb4db8c56525b37c3be923a467e39097cb6b9b46f2da417e85'}
 for name,digest in original.items():
  p=ROOT/('support-center.html' if name=='index.html' else name)
  checks+=1
- if name not in ['support.html','privacy.html','terms.html'] and (not p.exists() or hashlib.sha256(p.read_bytes()).hexdigest()!=digest):errors.append('Original content changed/missing: '+name)
+ expected=reviewed_successors.get(name,digest)
+ if name not in ['support.html','privacy.html','terms.html'] and (not p.exists() or hashlib.sha256(p.read_bytes()).hexdigest()!=expected):errors.append('Original or reviewed content changed/missing: '+name)
 class ArticleText(HTMLParser):
  def __init__(self):
   super().__init__(); self.depth=0; self.parts=[]; self.articles=[]
